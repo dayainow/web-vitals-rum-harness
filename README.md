@@ -192,11 +192,13 @@ path 변환 규칙:
 
 ## Lighthouse Audit Skill과 함께 쓰는 방식
 
-이 하네스는 실제 사용자 기준으로 “어느 페이지가 느린지”를 찾는다. 원인 분석은 Lighthouse/DevTools가 더 강하다.
+이 하네스는 실제 사용자 기준으로 “어느 페이지가 느린지”를 찾는다. Lighthouse Audit Skill은 그 페이지가 “왜 느린지”를 코드 레벨로 분석한다.
+
+두 하네스를 같이 쓰면 성능 개선 흐름이 감이나 단발성 점검이 아니라, 발견·진단·수정·재검증 루프로 정리된다.
 
 ```text
 Web Vitals RUM
-→ 실제 사용자 기준으로 느린 페이지 발견
+→ 실제 사용자 기준으로 느린 페이지와 나쁜 지표 발견
 
 Web Performance Audit Skill
 → 해당 페이지를 Lighthouse로 깊게 분석
@@ -207,6 +209,131 @@ Web Performance Audit Skill
 → Lighthouse로 before/after 확인
 → Web Vitals RUM으로 실제 사용자 지표 개선 확인
 ```
+
+### 역할 분리
+
+| 목적 | 사용하는 하네스 | 확인하는 것 |
+| --- | --- | --- |
+| 실제 사용자가 느끼는 성능 관측 | Web Vitals RUM Harness | 페이지, 기기, 지표, rating, poor 비율 |
+| 원인 분석 | Web Performance Audit Skill | LCP 요소, render-blocking 리소스, unused JS, layout shift, TBT |
+| 코드 수정 우선순위 결정 | 두 하네스 함께 사용 | 실제 영향이 큰 페이지부터 수정 |
+| 개선 여부 확인 | Lighthouse + RUM | lab 개선값과 field 개선 추세 |
+
+### A to Z 운영 흐름
+
+1. 대상 프로젝트에 Web Vitals RUM Harness를 설치한다.
+
+```bash
+git clone https://github.com/dayainow/web-vitals-rum-harness.git /tmp/web-vitals-rum-harness
+cp -R /tmp/web-vitals-rum-harness/templates/next-app-router/src/app/vitals ./src/app/vitals
+npm install web-vitals
+```
+
+2. `src/app/layout.tsx`에서 전역 수집기를 켠다.
+
+```tsx
+import WebVitalsInitializer from "./vitals/WebVitalsInitializer";
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="ko">
+      <body>
+        <WebVitalsInitializer />
+        {children}
+      </body>
+    </html>
+  );
+}
+```
+
+3. 개발 서버를 실행하고 실제 사용자처럼 이동·클릭·입력을 발생시킨다.
+
+```bash
+npm run dev
+```
+
+4. `/vitals/dashboard`에서 문제 페이지를 찾는다.
+
+주로 보는 신호:
+
+- `poor`가 반복되는 페이지
+- 모바일에서만 나빠지는 페이지
+- 특정 지표만 계속 나쁜 페이지
+- 최근 배포 이후 나빠진 페이지
+
+예시:
+
+```text
+/total-list
+deviceType = mobile
+metric = LCP
+rating = poor
+```
+
+이 경우 “모바일 사용자 기준으로 `/total-list`의 주요 콘텐츠 렌더링이 느리다”는 뜻이다.
+
+5. 문제 페이지를 Lighthouse Audit Skill로 분석한다.
+
+```text
+Use $web-performance-audit to analyze /total-list and recommend code-level fixes.
+```
+
+이미 Lighthouse 결과 JSON이 있다면 파일을 바로 분석한다.
+
+```text
+Use $web-performance-audit to analyze docs/lighthouse/total-list/summary_latest.json and recommend code-level fixes.
+```
+
+6. RUM 지표와 Lighthouse 진단을 연결해 수정 포인트를 정한다.
+
+| RUM에서 나쁜 지표 | Lighthouse에서 확인할 것 | 대표 수정 방향 |
+| --- | --- | --- |
+| LCP | LCP element, image priority, server response, render-blocking CSS/JS | `next/image` 최적화, `priority`, `sizes`, preload, 서버 캐시 |
+| INP | Total Blocking Time, long tasks, JS execution, hydration cost | client component 축소, dynamic import, 무거운 이벤트 핸들러 분리 |
+| CLS | layout shift elements, unsized media, late banners | 이미지/iframe 크기 고정, skeleton 높이 예약, 배너 영역 고정 |
+| TTFB | document request latency, server work, uncached fetch | fetch cache, API 병렬화, DB 쿼리 최적화, route caching |
+
+7. 코드 수정 후 Lighthouse before/after를 남긴다.
+
+```text
+Before
+- LCP: 4.1s
+- TBT: 620ms
+- CLS: 0.18
+
+After
+- LCP: 2.3s
+- TBT: 210ms
+- CLS: 0.04
+```
+
+8. 배포 후 RUM 대시보드에서 실제 사용자 지표를 다시 본다.
+
+단일 이벤트보다 다음 기준으로 판단한다.
+
+- p75
+- poor 비율
+- 모바일/데스크톱 분리
+- 페이지별 추세
+- 배포 전후 비교
+
+### 추천 운영 리듬
+
+```text
+매일 또는 매주
+1. /vitals/dashboard에서 poor 페이지 확인
+2. 영향도가 큰 상위 1~3개 페이지만 Lighthouse 분석
+3. 코드 레벨 수정안 도출
+4. PR에 Lighthouse before/after 첨부
+5. 배포 후 RUM 지표 개선 여부 확인
+```
+
+### 판단 기준
+
+- RUM이 나쁘고 Lighthouse도 나쁘다: 우선순위가 높은 실제 성능 문제다.
+- RUM은 나쁜데 Lighthouse는 괜찮다: 특정 기기, 네트워크, 사용자 환경, 서드파티 스크립트를 의심한다.
+- Lighthouse는 나쁜데 RUM은 괜찮다: lab 조건에서는 취약하지만 실제 사용자 영향은 아직 낮을 수 있다.
+- 둘 다 좋아졌다: 수정이 실제 사용자 경험까지 개선했을 가능성이 높다.
 
 관련 repo:
 
@@ -224,6 +351,7 @@ Web Performance Audit Skill
 - 분석 저장소: BigQuery, ClickHouse, Elastic
 - 알림: Slack, Discord, Email, PagerDuty
 - 지표 집계: p75, p90, poor ratio, page/device breakdown
+- 샘플링: 트래픽 규모에 따라 1~10% 수집
 
 ## 품질 체크
 
@@ -233,7 +361,6 @@ Web Performance Audit Skill
 npm install
 npm run check
 ```
-- 샘플링: 트래픽 규모에 따라 1~10% 수집
 
 ---
 
