@@ -1,0 +1,4 @@
+interface:
+  display_name: "Web Vitals RUM"
+  short_description: "Collect real-user Core Web Vitals in Next.js"
+  default_prompt: "Use $web-vitals-rum to add Core Web Vitals RUM collection and a dashboard to this Next.js app."
